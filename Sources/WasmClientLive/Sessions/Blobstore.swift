@@ -24,23 +24,26 @@ extension WasmActor {
 
     // MARK: - Upload Helper
 
-    /// Resolves the shared `upload` action and returns the non-empty result URL,
-    /// or throws. Both entry points differ only in how they source `fileURI`.
+    // The FlowKit 1.2.68 guest no longer registers the legacy UUID upload action;
+    // the gRPC method name is the route flow-kit-example uses.
+    private static let uploadMethod = "asyncify.blobstore.BlobstoreService/Upload"
+
+    /// Uploads through the blobstore method route and returns the non-empty result
+    /// URL, or throws. Both entry points differ only in how they source `fileURI`.
     private func upload(
         fileURI: String,
         filename: String
     ) async throws -> String {
         let instance = try await readyEngine()
-        let action = try await delegate.resolveAction(actionID: WasmClient.ActionID.upload.rawValue, logger: logger)
         let args: [String: Google_Protobuf_Value] = [
             "file": Google_Protobuf_Value(stringValue: fileURI),
             "filename": Google_Protobuf_Value(stringValue: filename),
         ]
-        let task = try await instance.create(action: action, args: args)
-        guard task.status == .completed, task.hasValue else {
-            throw WasmClient.Error.taskFailed(status: "\(task.status)")
-        }
-        let result = try BlobstoreUploadResult(unpackingAny: task.value)
+        let result: BlobstoreUploadResult = try await instance.run(
+            method: Self.uploadMethod,
+            providerId: "",
+            args: args
+        )
         guard !result.url.isEmpty else {
             throw WasmClient.Error.uploadFailed("Empty URL returned")
         }

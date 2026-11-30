@@ -437,6 +437,7 @@ actor WasmActor {
     var isResumingPendingTasks: Bool = false
 
     var streamGate: Task<Void, Never>?
+    var chatProviderByModel: [String: String] = [:]
 
     // MARK: - Init
 

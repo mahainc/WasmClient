@@ -12,18 +12,17 @@ extension WasmActor {
         messages: [WasmClient.Chat.Message]
     ) async throws -> WasmClient.Chat.Message {
         let instance = try await readyEngine()
-        let action = try await delegate.resolveAction(
-            actionID: WasmClient.ActionID.chat.rawValue,
-            preferredProvider: config.providerID.isEmpty ? nil : config.providerID,
-            logger: logger
-        )
 
         let bodyData = try Self.buildChatBody(config: config, messages: messages, stream: false)
         let bodyString = String(data: bodyData, encoding: .utf8)!
 
         let args = Self.chatArgs(bodyString: bodyString, config: config, includeProvider: false)
 
-        let task = try await instance.create(action: action, args: args)
+        let task = try await instance.create(
+            providerId: try await chatProviderID(for: config),
+            actionId: WasmClient.Chat.Method.chat.rawValue,
+            args: args
+        )
 
         guard task.status == .completed else {
             throw WasmClient.Error.taskFailed(status: "\(task.status)")
@@ -49,13 +48,8 @@ extension WasmActor {
         guard let engine = instance as? TaskWasmEngine else {
             throw WasmClient.Error.engineNotStarted
         }
-        logger("chatStream: resolving chat action...")
-        let action = try await delegate.resolveAction(
-            actionID: WasmClient.ActionID.chat.rawValue,
-            preferredProvider: config.providerID.isEmpty ? nil : config.providerID,
-            logger: logger
-        )
-        logger("chatStream: action resolved — provider: \(action.provider)")
+        let providerID = try await chatProviderID(for: config)
+        logger("chatStream: provider — \(providerID)")
 
         let bodyData = try Self.buildChatBody(config: config, messages: messages, stream: true)
         let bodyString = String(data: bodyData, encoding: .utf8)!
@@ -102,27 +96,36 @@ extension WasmActor {
 
             log("chatStream: Task started (requestID: \(requestID))...")
             do {
-                log("chatStream: calling engine.create(action:args:requestID:)...")
-                let task = try await engine.create(action: action, args: args, requestID: requestID)
+                log("chatStream: calling engine.create(providerId:actionId:args:requestID:)...")
+                let task = try await engine.create(
+                    providerId: providerID,
+                    actionId: WasmClient.Chat.Method.chat.rawValue,
+                    args: args,
+                    requestID: requestID
+                )
                 log(
                     "chatStream: task returned — status: \(task.status), hasValue: \(task.hasValue), didReceiveChunks: \(didReceiveChunks.value)"
                 )
 
-                if task.status != .completed {
-                    let deadline = Date().addingTimeInterval(60)
-                    let quietWindow: TimeInterval = 2.5
-                    log("chatStream: entering WS-stream wait (60s deadline, 2.5s quiet window)")
-                    while Date() < deadline {
-                        try await Task.sleep(nanoseconds: 200_000_000)
-                        if lastChunkAt.finished {
-                            log("chatStream: saw finish_reason:'stop', exiting wait")
-                            break
-                        }
-                        if !didReceiveChunks.value { continue }
-                        if Date().timeIntervalSince(lastChunkAt.value) >= quietWindow {
-                            log("chatStream: quiet window elapsed, exiting wait")
-                            break
-                        }
+                // Drain even when create() returns .completed: the FFI backend flushes
+                // buffered SSE chunks only after create() returns.
+                let returnedAt = Date()
+                let deadline = returnedAt.addingTimeInterval(SSEDrain.deadline)
+                let quietWindow = SSEDrain.quietWindow
+                log("chatStream: entering SSE drain (\(SSEDrain.deadline)s deadline, \(quietWindow)s quiet window)")
+                while Date() < deadline {
+                    try await Task.sleep(nanoseconds: SSEDrain.pollIntervalNanoseconds)
+                    if lastChunkAt.finished {
+                        log("chatStream: saw finish_reason:'stop', exiting wait")
+                        break
+                    }
+                    if !didReceiveChunks.value {
+                        if task.status == .completed, Date().timeIntervalSince(returnedAt) >= quietWindow { break }
+                        continue
+                    }
+                    if Date().timeIntervalSince(lastChunkAt.value) >= quietWindow {
+                        log("chatStream: quiet window elapsed, exiting wait")
+                        break
                     }
                 }
 
@@ -399,6 +402,74 @@ extension WasmActor {
         }
 
         return Self.parseChatCompletion(data)
+    }
+
+    /// Resolves an unset provider as flow-kit-example does: the model's own
+    /// `provider_id` from ListModels, initialized once, then pinned on every turn.
+    /// An empty id would let the guest's picker rotate onto an incompatible provider.
+    private func chatProviderID(for config: WasmClient.Chat.Config) async throws -> String {
+        guard config.providerID.isEmpty else { return config.providerID }
+        let instance = try await readyEngine()
+        let providerID: String
+        if let cached = chatProviderByModel[config.model] {
+            providerID = cached
+        } else {
+            providerID = try await catalogProviderID(model: config.model, instance: instance)
+            chatProviderByModel[config.model] = providerID
+            logger("chat: model \(config.model) → provider \(providerID)")
+        }
+        if !delegate.isProviderInitialized(providerID) {
+            do {
+                let _: OpenAIInitResponse = try await instance.run(
+                    method: WasmClient.Chat.Method.providerInit.rawValue,
+                    providerId: providerID,
+                    args: ["metadata": .init(structValue: Google_Protobuf_Struct())]
+                )
+            } catch {
+                logger("chat: provider init failed — \(error); continuing like flow-kit-example")
+            }
+            delegate.markProviderInitialized(providerID)
+        }
+        return providerID
+    }
+
+    private static let catalogPageSize = 100
+    private static let modelProviderKey = "provider_id"
+
+    /// Bounds for draining SSE chunks after `create()` returns.
+    private enum SSEDrain {
+        static let deadline: TimeInterval = 60
+        static let quietWindow: TimeInterval = 2.5
+        static let pollIntervalNanoseconds: UInt64 = 100_000_000
+    }
+
+    /// Pages ListModels until the row whose id is `model`; a keyword search for
+    /// it returns nothing, so the catalog is walked instead.
+    private func catalogProviderID(
+        model: String,
+        instance: TaskWasmProtocol
+    ) async throws -> String {
+        var offset = 0
+        while true {
+            let page: TypesListModels = try await instance.run(
+                method: WasmClient.Chat.Method.listModels.rawValue,
+                args: [
+                    "offset": .init(numberValue: Double(offset)),
+                    "limit": .init(numberValue: Double(Self.catalogPageSize)),
+                ]
+            )
+            if let row = page.data.first(where: { $0.id == model }),
+                case .stringValue(let providerID)? = row.metadata.fields[Self.modelProviderKey]?.kind,
+                !providerID.isEmpty
+            {
+                return providerID
+            }
+            offset += page.data.count
+            let reachedCatalogEnd = page.data.isEmpty || offset >= Int(page.total)
+            if reachedCatalogEnd { break }
+        }
+        logger("chat: no ListModels row for \(model) among \(offset) models")
+        throw WasmClient.Error.noProviderFound(action: model)
     }
 
     func listProviders() async throws -> [WasmClient.Chat.ProviderInfo] {
