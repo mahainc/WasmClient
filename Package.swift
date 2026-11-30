@@ -22,10 +22,11 @@ let package = Package(
             url: "https://github.com/mahainc/flow-kit.git",
             exact: "1.2.67-27.2-ffi"
         ),
-        // FlowKit-linking targets must provide SwiftProtobuf explicitly.
+        // FlowKit 1.2.67 embeds SwiftProtobuf 1.38.1; 1.40.0 changed AnyMessageStorage's
+        // layout, so unpacking a FlowKit-built Any crashes. Move this range with FlowKit.
         .package(
             url: "https://github.com/apple/swift-protobuf.git",
-            from: "1.22.0"
+            "1.38.1"..<"1.40.0"
         ),
     ],
     targets: [
