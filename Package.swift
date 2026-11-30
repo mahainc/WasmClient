@@ -20,9 +20,9 @@ let package = Package(
         // Exact pin keeps sibling FlowKit consumers on one shared engine build.
         .package(
             url: "https://github.com/mahainc/flow-kit.git",
-            exact: "1.2.67-27.2-ffi"
+            exact: "1.2.68-27.2-ffi"
         ),
-        // FlowKit 1.2.67 embeds SwiftProtobuf 1.38.1; 1.40.0 changed AnyMessageStorage's
+        // FlowKit 1.2.68 embeds SwiftProtobuf 1.38.1; 1.40.0 changed AnyMessageStorage's
         // layout, so unpacking a FlowKit-built Any crashes. Move this range with FlowKit.
         .package(
             url: "https://github.com/apple/swift-protobuf.git",
