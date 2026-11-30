@@ -120,7 +120,9 @@ extension WasmActor {
                         break
                     }
                     if !didReceiveChunks.value {
-                        if task.status == .completed, Date().timeIntervalSince(returnedAt) >= quietWindow { break }
+                        if task.status == .completed, Date().timeIntervalSince(returnedAt) >= SSEDrain.chunklessGrace {
+                            break
+                        }
                         continue
                     }
                     if Date().timeIntervalSince(lastChunkAt.value) >= quietWindow {
@@ -436,10 +438,14 @@ extension WasmActor {
     private static let catalogPageSize = 100
     private static let modelProviderKey = "provider_id"
 
-    /// Bounds for draining SSE chunks after `create()` returns.
+    /// Bounds for draining SSE chunks after `create()` returns. A reply normally ends on
+    /// its `stop` chunk; the quiet window only catches a provider that hangs up without
+    /// one, and 2.5s cut VTN replies mid-sentence (it pauses longer between chunks).
     private enum SSEDrain {
         static let deadline: TimeInterval = 60
-        static let quietWindow: TimeInterval = 2.5
+        static let quietWindow: TimeInterval = 10
+        /// How long a completed task with no chunks waits before using its value instead.
+        static let chunklessGrace: TimeInterval = 2.5
         static let pollIntervalNanoseconds: UInt64 = 100_000_000
     }
 
