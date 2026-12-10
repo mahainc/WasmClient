@@ -19,6 +19,7 @@ internal final class WasmDelegate: NSObject, WasmInstanceDelegate, @unchecked Se
     private var logger: (@Sendable (String) -> Void)?
     private var stateContinuations: [UUID: AsyncStream<WasmClient.EngineState>.Continuation] = [:]
     private var lastState: WasmClient.EngineState = .stopped
+    private var isDownloadingGuest = false
     private let stateLock = NSLock()
     private var startContinuation: CheckedContinuation<Void, Swift.Error>?
     private var startTimeoutTask: Task<Void, Never>?
@@ -132,8 +133,10 @@ internal final class WasmDelegate: NSObject, WasmInstanceDelegate, @unchecked Se
                 timeout?.cancel()
                 continuation?.resume()
             case .reload:
+                stateLock.withLock { isDownloadingGuest = false }
                 return
             case .updating(let progress):
+                stateLock.withLock { isDownloadingGuest = true }
                 mapped = .updating(progress)
             default:
                 logger?("Unmapped FlowKit state \(state) — defaulting to .stopped")
@@ -346,20 +349,29 @@ internal final class WasmDelegate: NSObject, WasmInstanceDelegate, @unchecked Se
             try await ensureActionsLoaded(logger: logger)
             if actionCache[actionID]?.isEmpty == false { return }
         }
-        for attempt in 1...10 {  // 10 × 500ms = up to 5s
-            guard let engine else { throw WasmClient.Error.engineNotStarted }
-            let all = try await engine.actions()
-            if !all.actions.isEmpty {
-                let cache = Dictionary(grouping: all.actions, by: \.id)
-                actionCache = cache
-                if cache[actionID]?.isEmpty == false {
-                    logger("action '\(actionID)' available after refresh poll \(attempt)")
-                    return
-                }
+        let clock = ContinuousClock()
+        var wait = MissingActionWait(start: clock.now)
+        var attempt = 0
+        while clock.now < wait.deadline {
+            attempt += 1
+            if try await refreshFindsAction(actionID) {
+                logger("action '\(actionID)' available after refresh poll \(attempt)")
+                return
             }
-            logger("action '\(actionID)' missing — refresh poll \(attempt)/10")
+            logger("action '\(actionID)' missing — refresh poll \(attempt)")
             try await Task.sleep(nanoseconds: 500_000_000)
+            if stateLock.withLock({ isDownloadingGuest }) {
+                wait.extend(now: clock.now)
+            }
         }
+    }
+
+    private func refreshFindsAction(_ actionID: String) async throws -> Bool {
+        guard let engine else { throw WasmClient.Error.engineNotStarted }
+        let all = try await engine.actions()
+        guard !all.actions.isEmpty else { return false }
+        actionCache = Dictionary(grouping: all.actions, by: \.id)
+        return actionCache[actionID]?.isEmpty == false
     }
 
     /// Ensures the action is discovered, then returns its non-empty provider
@@ -561,5 +573,24 @@ actor WasmActor {
         let inner = String(pattern.dropFirst(2).dropLast(2))
         let values = inner.components(separatedBy: "|")
         return values.isEmpty ? nil : values
+    }
+}
+
+/// The bundled guest serves only part of the actions until the downloaded guest reloads, so a
+/// request for a missing action waits one short window, extended while a download is running.
+struct MissingActionWait: Equatable {
+    static let window = Duration.seconds(5)
+    static let downloadCap = Duration.seconds(180)
+
+    let start: ContinuousClock.Instant
+    private(set) var deadline: ContinuousClock.Instant
+
+    init(start: ContinuousClock.Instant) {
+        self.start = start
+        deadline = start + Self.window
+    }
+
+    mutating func extend(now: ContinuousClock.Instant) {
+        deadline = min(max(deadline, now + Self.window), start + Self.downloadCap)
     }
 }
