@@ -5,6 +5,7 @@ swift_test(
     srcs = [
         "AIArtProviderFailoverTests.swift",
         "CaloriesMapperTests.swift",
+        "ChatCatalogRouteTests.swift",
         "ChatRunTests.swift",
         "ChatStreamTests.swift",
         "MissingActionDeadlineTests.swift",

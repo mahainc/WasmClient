@@ -449,7 +449,7 @@ actor WasmActor {
     var isResumingPendingTasks: Bool = false
 
     var streamGate: Task<Void, Never>?
-    var chatProviderByModel: [String: String] = [:]
+    var chatRouteByModel: [String: ChatCatalogRoute] = [:]
 
     // MARK: - Init
 

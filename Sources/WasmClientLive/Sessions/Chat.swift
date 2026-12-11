@@ -12,6 +12,8 @@ extension WasmActor {
         messages: [WasmClient.Chat.Message]
     ) async throws -> WasmClient.Chat.Message {
         let instance = try await readyEngine()
+        let route = try await chatRoute(for: config)
+        let config = config.running(route.modelID)
 
         let bodyData = try Self.buildChatBody(config: config, messages: messages, stream: false)
         let bodyString = String(data: bodyData, encoding: .utf8)!
@@ -19,7 +21,7 @@ extension WasmActor {
         let args = Self.chatArgs(bodyString: bodyString, config: config, includeProvider: false)
 
         let task = try await instance.create(
-            providerId: try await chatProviderID(for: config),
+            providerId: route.providerID,
             actionId: WasmClient.Chat.Method.chat.rawValue,
             args: args
         )
@@ -48,8 +50,9 @@ extension WasmActor {
         guard let engine = instance as? TaskWasmEngine else {
             throw WasmClient.Error.engineNotStarted
         }
-        let providerID = try await chatProviderID(for: config)
-        logger("chatStream: provider — \(providerID)")
+        let route = try await chatRoute(for: config)
+        let config = config.running(route.modelID)
+        logger("chatStream: provider — \(route.providerID)")
 
         let bodyData = try Self.buildChatBody(config: config, messages: messages, stream: true)
         let bodyString = String(data: bodyData, encoding: .utf8)!
@@ -98,7 +101,7 @@ extension WasmActor {
             do {
                 log("chatStream: calling engine.create(providerId:actionId:args:requestID:)...")
                 let task = try await engine.create(
-                    providerId: providerID,
+                    providerId: route.providerID,
                     actionId: WasmClient.Chat.Method.chat.rawValue,
                     args: args,
                     requestID: requestID
@@ -409,30 +412,42 @@ extension WasmActor {
     /// Resolves an unset provider as flow-kit-example does: the model's own
     /// `provider_id` from ListModels, initialized once, then pinned on every turn.
     /// An empty id would let the guest's picker rotate onto an incompatible provider.
-    private func chatProviderID(for config: WasmClient.Chat.Config) async throws -> String {
-        guard config.providerID.isEmpty else { return config.providerID }
+    private func chatRoute(for config: WasmClient.Chat.Config) async throws -> ChatCatalogRoute {
+        guard config.providerID.isEmpty else {
+            return ChatCatalogRoute(modelID: config.model, providerID: config.providerID)
+        }
         let instance = try await readyEngine()
-        let providerID: String
-        if let cached = chatProviderByModel[config.model] {
-            providerID = cached
-        } else {
-            providerID = try await catalogProviderID(model: config.model, instance: instance)
-            chatProviderByModel[config.model] = providerID
-            logger("chat: model \(config.model) → provider \(providerID)")
+        let route = try await cachedCatalogRoute(model: config.model, instance: instance)
+        await initializeProviderOnce(route.providerID, instance: instance)
+        return route
+    }
+
+    private func cachedCatalogRoute(
+        model: String,
+        instance: TaskWasmProtocol
+    ) async throws -> ChatCatalogRoute {
+        if let cached = chatRouteByModel[model] { return cached }
+        let route = try await catalogRoute(model: model, instance: instance)
+        chatRouteByModel[model] = route
+        logger("chat: model \(model) → \(route.modelID) on provider \(route.providerID)")
+        return route
+    }
+
+    private func initializeProviderOnce(
+        _ providerID: String,
+        instance: TaskWasmProtocol
+    ) async {
+        if delegate.isProviderInitialized(providerID) { return }
+        do {
+            let _: OpenAIInitResponse = try await instance.run(
+                method: WasmClient.Chat.Method.providerInit.rawValue,
+                providerId: providerID,
+                args: ["metadata": .init(structValue: Google_Protobuf_Struct())]
+            )
+        } catch {
+            logger("chat: provider init failed — \(error); continuing like flow-kit-example")
         }
-        if !delegate.isProviderInitialized(providerID) {
-            do {
-                let _: OpenAIInitResponse = try await instance.run(
-                    method: WasmClient.Chat.Method.providerInit.rawValue,
-                    providerId: providerID,
-                    args: ["metadata": .init(structValue: Google_Protobuf_Struct())]
-                )
-            } catch {
-                logger("chat: provider init failed — \(error); continuing like flow-kit-example")
-            }
-            delegate.markProviderInitialized(providerID)
-        }
-        return providerID
+        delegate.markProviderInitialized(providerID)
     }
 
     private static let catalogPageSize = 100
@@ -451,31 +466,32 @@ extension WasmActor {
 
     /// Pages ListModels until the row whose id is `model`; a keyword search for
     /// it returns nothing, so the catalog is walked instead.
-    private func catalogProviderID(
+    private func catalogRoute(
         model: String,
         instance: TaskWasmProtocol
-    ) async throws -> String {
-        var offset = 0
+    ) async throws -> ChatCatalogRoute {
+        var rows: [ChatCatalogRoute] = []
         while true {
             let page: TypesListModels = try await instance.run(
                 method: WasmClient.Chat.Method.listModels.rawValue,
                 args: [
-                    "offset": .init(numberValue: Double(offset)),
+                    "offset": .init(numberValue: Double(rows.count)),
                     "limit": .init(numberValue: Double(Self.catalogPageSize)),
                 ]
             )
-            if let row = page.data.first(where: { $0.id == model }),
-                case .stringValue(let providerID)? = row.metadata.fields[Self.modelProviderKey]?.kind,
-                !providerID.isEmpty
-            {
-                return providerID
+            rows += page.data.map {
+                ChatCatalogRoute(modelID: $0.id, providerID: $0.metadata.fields.string(Self.modelProviderKey))
             }
-            offset += page.data.count
-            let reachedCatalogEnd = page.data.isEmpty || offset >= Int(page.total)
+            if let served = rows.first(where: { $0.serves(model) }) { return served }
+            let reachedCatalogEnd = page.data.isEmpty || rows.count >= Int(page.total)
             if reachedCatalogEnd { break }
         }
-        logger("chat: no ListModels row for \(model) among \(offset) models")
-        throw WasmClient.Error.noProviderFound(action: model)
+        guard let substitute = ChatCatalogRoute.pick(model: model, from: rows) else {
+            logger("chat: no routable ListModels row among \(rows.count) models")
+            throw WasmClient.Error.noProviderFound(action: model)
+        }
+        logger("chat: \(model) not among \(rows.count) ListModels rows — substituting \(substitute.modelID)")
+        return substitute
     }
 
     func listProviders() async throws -> [WasmClient.Chat.ProviderInfo] {
@@ -787,6 +803,24 @@ extension WasmActor {
         }
         let text = String(data: data, encoding: .utf8) ?? ""
         return WasmClient.Chat.Message(role: .assistant, content: text)
+    }
+}
+
+// MARK: - Config routing
+
+extension WasmClient.Chat.Config {
+    /// This config sent to `modelID` — the catalog may route a turn onto another model.
+    fileprivate func running(_ modelID: String) -> Self {
+        Self(
+            model: modelID,
+            endpoint: endpoint,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            tools: tools,
+            providerID: providerID,
+            webSearch: webSearch,
+            modalities: modalities
+        )
     }
 }
 

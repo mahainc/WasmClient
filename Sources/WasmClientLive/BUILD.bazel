@@ -22,6 +22,7 @@ swift_library(
         "Sessions/Blobstore.swift",
         "Sessions/Calories.swift",
         "Sessions/Chat.swift",
+        "Sessions/ChatCatalogRoute.swift",
         "Sessions/ChatRun.swift",
         "Sessions/ChatStream.swift",
         "Sessions/HomeDecor.swift",
