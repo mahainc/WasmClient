@@ -7,6 +7,7 @@ swift_test(
         "CaloriesMapperTests.swift",
         "ChatRunTests.swift",
         "ChatStreamTests.swift",
+        "EngineStartWaitTests.swift",
         "NewsMapperTests.swift",
         "PlantMapperTests.swift",
         "VisionMapperTests.swift",

@@ -163,6 +163,9 @@ internal final class WasmDelegate: NSObject, WasmInstanceDelegate, @unchecked Se
         }
 
         isStarting = true
+        // A failed start leaves the flag set; without this the next start would
+        // skip waiting for its own `.running`.
+        clearRunning()
         self.logger = logger
 
         do {
@@ -243,18 +246,14 @@ internal final class WasmDelegate: NSObject, WasmInstanceDelegate, @unchecked Se
     /// Suspends until the delegate reports `.running`, or fails after 30s.
     /// Returns immediately when the engine already reached running. The waiter
     /// and its timeout are stored so the `.running` callback can settle them.
-    private func awaitRunning() async throws {
+    func awaitRunning() async throws {
         if isRunning() { return }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Swift.Error>) in
-            let alreadyRunning = runningLock.withLock { engineDidReachRunning }
-            if alreadyRunning {
-                continuation.resume()
-                return
-            }
             // [weak self] so a cancelled start doesn't pin the delegate for 30s.
             let timeoutTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
-                guard let self else { return }
+                // A cancelled timeout must not fail the waiter of a later start.
+                guard let self, !Task.isCancelled else { return }
                 let pending = self.runningLock.withLock { () -> CheckedContinuation<Void, Swift.Error>? in
                     let continuation = self.startContinuation
                     self.startContinuation = nil
@@ -262,10 +261,18 @@ internal final class WasmDelegate: NSObject, WasmInstanceDelegate, @unchecked Se
                 }
                 pending?.resume(throwing: WasmClient.Error.engineInitFailed)
             }
-            // Set both fields under one lock so they clear together atomically.
-            runningLock.withLock {
+            // Check the flag and store the waiter under one lock. With two, a
+            // `.running` callback landing in between finds no waiter to resume
+            // and the start fails after 30s although the engine is up.
+            let alreadyRunning = runningLock.withLock {
+                if engineDidReachRunning { return true }
                 self.startContinuation = continuation
                 self.startTimeoutTask = timeoutTask
+                return false
+            }
+            if alreadyRunning {
+                timeoutTask.cancel()
+                continuation.resume()
             }
         }
     }
